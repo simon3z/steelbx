@@ -127,27 +127,19 @@ done
 %{__cargo} test %{__cargo_common_opts} --profile rpm --lib --bins --no-fail-fast
 %endif
 
-# No rpm macro exists for loading SELinux modules; these follow the
-# distro convention (hand-written shell, cf. container-selinux):
-# $1-guards, SELINUXTYPE from /etc/selinux/config, semodule -n -X 200,
-# and '|| :' so policy-load problems never fail the rpm transaction.
+# Module load/unload follow the distro convention: the selinux-policy
+# macros (%%selinux_modules_install/%%selinux_modules_uninstall) semodule
+# -i/-r the module into the store and run load_policy, so the running
+# kernel policy is updated as well; the '|| :' inside the macros means
+# policy-load problems never fail the rpm transaction. Install runs on
+# every transaction (fresh install and upgrade); the uninstall macro
+# checks $1 itself (only the last instance removal removes the module).
 %post selinux
-# $1 = number of package instances after install; 1 = fresh install.
-if [ $1 -eq 1 ] && [ -d /sys/fs/selinux ]; then
-    . /etc/selinux/config
-    semodule -n -s ${SELINUXTYPE} -X 200 -i \
-        %{_datadir}/selinux/packages/steelbx_selinux.pp || :
-else
-    echo "The SELinux module is not being loaded now (SELinux disabled"
-    echo "or upgrade). Load it with:"
-    echo "  semodule -i %{_datadir}/selinux/packages/steelbx_selinux.pp"
-fi
+%selinux_modules_install %{_datadir}/selinux/packages/steelbx_selinux.pp
 
 %postun selinux
-# $1 = number of package instances left after removal; 0 = last one.
-if [ $1 -eq 0 ] && [ -d /sys/fs/selinux ]; then
-    . /etc/selinux/config
-    semodule -n -s ${SELINUXTYPE} -X 200 -r steelbx_selinux || :
+if [ $1 -eq 0 ]; then
+    %selinux_modules_uninstall %{_datadir}/selinux/packages/steelbx_selinux.pp
 fi
 
 %files selinux
