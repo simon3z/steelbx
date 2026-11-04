@@ -13,7 +13,9 @@ jobs:
     name: Build RPM
     runs-on: ubuntu-latest
     container:
-      image: fedora:latest
+      # Pinned (not fedora:latest): the build environment must be
+      # reproducible — latest moves to the next release at GA.
+      image: fedora:45
     steps:
       # git must be in PATH BEFORE checkout, or it falls back to
       # the REST API and no .git directory is created
