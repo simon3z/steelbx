@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name:           steelbx
-Version:        0.3.0
+Version:        0.3.1
 # Release: computed by rpm-build.sh (--define release N = commits since
 # the last tag + 1); defaults to 1 when release is not defined.
 Release:        %{?release}%{!?release:1}%{?dist}
@@ -160,6 +160,9 @@ fi
 # the last tag + 1); this entry and Release: expand from the same macro,
 # so the changelog always matches the built Release.
 %changelog
+* Fri Dec 11 2026 Federico Simoncelli <federico.simoncelli@gmail.com> - 0.3.1-%{?release}%{!?release:1}
+- Updated to upstream 0.3.1
+
 * Wed Nov 04 2026 Federico Simoncelli <federico.simoncelli@gmail.com> - 0.3.0-%{?release}%{!?release:1}
 - Updated to upstream 0.3.0
 
