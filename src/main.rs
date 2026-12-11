@@ -584,25 +584,38 @@ mod tests {
 
     /// The test-built binary. `CARGO_BIN_EXE_steelbx` is set for test
     /// targets that depend on the bin (integration tests); the bin's
-    /// own unit tests sit beside it in `target/<profile>/deps`, so
-    /// fall back to that relative path.
+    /// own unit tests run from a cargo-internal directory (current
+    /// toolchains: `target/<profile>/build/steelbx/<hash>/...`, older
+    /// ones: `target/<profile>/deps`), so locate the profile directory
+    /// — the first ancestor directly under `target` — where cargo
+    /// places the built binary; falling back to the nearest ancestor
+    /// holding an executable of that name (renamed target dirs).
     fn binary() -> std::path::PathBuf {
         if let Ok(p) = std::env::var("CARGO_BIN_EXE_steelbx") {
             return p.into();
         }
+        let name = format!("steelbx{}", std::env::consts::EXE_SUFFIX);
         let exe = std::env::current_exe().unwrap();
-        let profile = exe
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap() // .../deps → .../target/<profile>
-            .join(format!("steelbx{}", std::env::consts::EXE_SUFFIX));
-        assert!(
-            profile.exists(),
-            "test-built binary missing: {}",
-            profile.display()
-        );
-        profile
+        let mut dir = exe.parent().unwrap();
+        while let Some(parent) = dir.parent() {
+            if parent.file_name() == Some(std::ffi::OsStr::new("target")) {
+                let cand = dir.join(&name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+            dir = parent;
+        }
+        let mut dir = exe.parent().unwrap();
+        loop {
+            let cand = dir.join(&name);
+            if cand.is_file() {
+                return cand;
+            }
+            dir = dir
+                .parent()
+                .expect("reached the filesystem root without finding the built binary");
+        }
     }
 
     #[test]
