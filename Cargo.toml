@@ -5,7 +5,6 @@ edition = "2021"
 description = "Run unsupervised workloads in isolated podman containers with security profiles"
 license = "Apache-2.0"
 repository = "https://github.com/simon3z/steelbx"
-homepage = "https://github.com/simon3z/steelbx"
 rust-version = "1.85"
 
 [dependencies]
