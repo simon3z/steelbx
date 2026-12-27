@@ -622,9 +622,33 @@ pub fn normalize_arch(value: &str) -> Result<String> {
 
 /// A short random hex token (8 hex chars, 32 bits) for generated box
 /// names: no state, no race, compact. The 2^32 space makes a collision
-/// negligible (birthday bound ≈ 65k concurrent names).
+/// negligible (birthday bound ≈ 65k concurrent names). Drawn from
+/// `/dev/urandom` (the kernel CSPRNG); if that is unavailable, a
+/// time/pid/counter mix stands in — the token needs uniqueness, not
+/// secrecy (a collision is retried by the caller anyway).
 pub fn random_hex_token() -> String {
-    format!("{:08x}", fastrand::u32(0..=u32::MAX))
+    let mut bytes = [0u8; 4];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok()
+    {
+        return bytes.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos
+        ^ (std::process::id() as u64).rotate_left(32)
+        ^ COUNTER
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 32;
+    x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+    x ^= x >> 32;
+    format!("{x:08x}")
 }
 
 /// A generated box name: `<base>-<8 hex>`. The base is coerced to a

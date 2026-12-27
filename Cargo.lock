@@ -338,7 +338,6 @@ dependencies = [
  "anyhow",
  "clap",
  "clap_complete",
- "fastrand",
  "indexmap",
  "libc",
  "serde",
