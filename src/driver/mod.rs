@@ -288,7 +288,12 @@ impl Podman {
     }
 
     /// One machine-readable image inspect: layout + declared name.
-    pub fn image_meta(&self, image: &str) -> Result<ImageMeta> {
+    /// `arch` (normalized, e.g. `arm64`) is carried into the pull when
+    /// the image is not local, so the requested manifest is fetched —
+    /// a native local copy must not satisfy a foreign-arch create
+    /// under `--pull=missing`. `podman image inspect` has no arch
+    /// selector, so the inspect itself is arch-agnostic.
+    pub fn image_meta(&self, image: &str, arch: Option<&str>) -> Result<ImageMeta> {
         let args = vec![
             "image".to_string(),
             "inspect".to_string(),
@@ -300,7 +305,13 @@ impl Podman {
                 let msg = format!("{e}");
                 if msg.contains("image not known") || msg.contains("not found") {
                     eprintln!("image '{image}' not local — pulling");
-                    self.run_passthrough(&["pull".to_string(), image.to_string()])
+                    let mut pull_args = vec!["pull".to_string()];
+                    if let Some(a) = arch {
+                        pull_args.push("--arch".to_string());
+                        pull_args.push(a.to_string());
+                    }
+                    pull_args.push(image.to_string());
+                    self.run_passthrough(&pull_args)
                         .with_context(|| format!("pulling image '{image}'"))?;
                     self.run(&args)
                         .with_context(|| format!("inspecting image '{image}'"))?
@@ -581,6 +592,34 @@ pub fn is_valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
 }
 
+/// Normalize a requested container architecture to podman's
+/// `--arch` spelling (GOARCH / OCI names: `arm64`, `amd64`, ...).
+/// Host names users reach for (`aarch64`, `x86_64`, `armhf`) map to
+/// their container equivalents; anything else is rejected — an arch
+/// is an enumerated set, unlike the free-form namespace passthrough
+/// values. Shared by the profile key and the CLI flag (which bypasses
+/// config validation), so both spellings are accepted in one place.
+/// Callers treat empty as absent before calling.
+pub fn normalize_arch(value: &str) -> Result<String> {
+    let v = value.trim();
+    let normalized = match v {
+        "aarch64" => "arm64",
+        "x86_64" | "amd64" => "amd64",
+        "armhf" | "armv7l" | "armv6l" | "arm" => "arm",
+        "x86" | "386" => "386",
+        other => other,
+    };
+    if !matches!(
+        normalized,
+        "amd64" | "arm64" | "arm" | "386" | "ppc64le" | "ppc64" | "s390x" | "riscv64" | "loong64"
+    ) {
+        bail!(
+            "arch: {value:?} is not a supported architecture (expected amd64, arm64, arm, 386, ppc64le, ppc64, s390x, riscv64, or loong64)"
+        );
+    }
+    Ok(normalized.to_string())
+}
+
 /// A short random hex token (8 hex chars, 32 bits) for generated box
 /// names: no state, no race, compact. The 2^32 space makes a collision
 /// negligible (birthday bound ≈ 65k concurrent names).
@@ -632,6 +671,32 @@ mod tests {
         assert!(is_valid_name("feature-x"));
         assert!(!is_valid_name("-x"));
         assert!(!is_valid_name("has space"));
+    }
+
+    #[test]
+    fn arch_normalizes_host_spellings() {
+        assert_eq!(normalize_arch("arm64").unwrap(), "arm64");
+        assert_eq!(normalize_arch("aarch64").unwrap(), "arm64");
+        assert_eq!(normalize_arch("amd64").unwrap(), "amd64");
+        assert_eq!(normalize_arch("x86_64").unwrap(), "amd64");
+        assert_eq!(normalize_arch("armhf").unwrap(), "arm");
+        assert_eq!(normalize_arch("armv7l").unwrap(), "arm");
+        assert_eq!(normalize_arch("ppc64le").unwrap(), "ppc64le");
+        assert_eq!(normalize_arch("  arm64  ").unwrap(), "arm64");
+    }
+
+    #[test]
+    fn arch_rejects_unknown_values() {
+        for bad in [
+            "",
+            "mips",
+            "aarch32",
+            "arm64/v8",
+            "linux/arm64",
+            "arm64 arm64",
+        ] {
+            assert!(normalize_arch(bad).is_err(), "{bad:?} should be rejected");
+        }
     }
 
     #[test]

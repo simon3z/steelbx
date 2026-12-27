@@ -360,7 +360,7 @@ fn g2_image_declared_command() {
     build_declared_cmd_image(img).unwrap();
 
     // The declared name/cmd round-trip through the driver's inspect.
-    let meta = match pod.image_meta(img) {
+    let meta = match pod.image_meta(img, None) {
         Ok(m) => m,
         Err(e) => {
             cleanup_lbl_image(img);
@@ -442,7 +442,7 @@ fn g1_create_exec_rm() {
     ensure_base_image_local(image);
 
     // Layout is the image's: mount lands at <WORKDIR>/<basename>.
-    let meta = match pod.image_meta(image) {
+    let meta = match pod.image_meta(image, None) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("skipping: {e}");
@@ -509,7 +509,7 @@ fn g4_init_commands_run_as_root_after_create() {
     let pod = steelbx::driver::Podman::detect().unwrap();
     ensure_base_image_local("registry.fedoraproject.org/fedora:42");
     let meta = pod
-        .image_meta("registry.fedoraproject.org/fedora:42")
+        .image_meta("registry.fedoraproject.org/fedora:42", None)
         .unwrap();
     let workdir = match meta.workdir {
         Some(w) => w,
@@ -542,7 +542,7 @@ fn g7_files_are_copied_before_init_cmds() {
     let pod = steelbx::driver::Podman::detect().unwrap();
     ensure_base_image_local("registry.fedoraproject.org/fedora:42");
     let meta = pod
-        .image_meta("registry.fedoraproject.org/fedora:42")
+        .image_meta("registry.fedoraproject.org/fedora:42", None)
         .unwrap();
     let workdir = match meta.workdir {
         Some(w) => w,

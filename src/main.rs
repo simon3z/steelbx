@@ -36,25 +36,19 @@ fn dispatch(cli: &Cli) -> anyhow::Result<()> {
             profile,
             image,
             box_name,
+            arch,
             paths,
-        } => cmd_create(
-            profile.as_deref().unwrap_or("default"),
-            image.as_deref(),
-            box_name.as_deref(),
-            paths,
-        ),
+        } => cmd_create(&create_request(profile, image, box_name, arch, paths)),
         Cmd::Run {
             profile,
             image,
             box_name,
+            arch,
             env,
             paths,
         } => std::process::exit(cmd_run(
-            profile.as_deref().unwrap_or("default"),
-            image.as_deref(),
-            box_name.as_deref(),
+            &create_request(profile, image, box_name, arch, paths),
             env,
-            paths,
         )),
         Cmd::Enter { box_name, env } => cmd_enter(box_name, env),
         Cmd::Rm {
@@ -68,17 +62,40 @@ fn dispatch(cli: &Cli) -> anyhow::Result<()> {
     }
 }
 
-fn cmd_create(
-    profile: &str,
-    image: Option<&str>,
-    box_name: Option<&str>,
-    paths: &[String],
-) -> anyhow::Result<()> {
+/// Build the create/run request from the parsed CLI fields (the
+/// profile defaults to `default` when the flag is absent).
+fn create_request<'a>(
+    profile: &'a Option<String>,
+    image: &'a Option<String>,
+    box_name: &'a Option<String>,
+    arch: &'a Option<String>,
+    paths: &'a [String],
+) -> CreateRequest<'a> {
+    CreateRequest {
+        profile: profile.as_deref().unwrap_or("default"),
+        image: image.as_deref(),
+        box_name: box_name.as_deref(),
+        arch: arch.as_deref(),
+        paths,
+    }
+}
+
+/// The create/run inputs (CLI > profile > defaults): one bundle so
+/// `prepare_create` stays under the argument limit as flags grow.
+struct CreateRequest<'a> {
+    profile: &'a str,
+    image: Option<&'a str>,
+    box_name: Option<&'a str>,
+    arch: Option<&'a str>,
+    paths: &'a [String],
+}
+
+fn cmd_create(req: &CreateRequest) -> anyhow::Result<()> {
     let pod = Podman::detect()?;
     if !driver::Podman::is_remote() {
         driver::warn_rootful();
     }
-    let (spec, name, base, hashed) = prepare_create(&pod, profile, image, paths, box_name)?;
+    let (spec, name, base, hashed) = prepare_create(&pod, req)?;
     let created = create_box(&pod, &spec, &name, &base, hashed)?;
     println!("Created box: {created}");
     println!("Enter with: steelbx enter {created}");
@@ -110,13 +127,7 @@ fn create_box(
 
 /// Disposable box: create → enter → auto-rm. Like `podman run --rm`.
 /// Returns the session's exit code (the shell's, or 130 if interrupted).
-fn cmd_run(
-    profile: &str,
-    image: Option<&str>,
-    box_name: Option<&str>,
-    env: &[String],
-    paths: &[String],
-) -> i32 {
+fn cmd_run(req: &CreateRequest, env: &[String]) -> i32 {
     let pod = match Podman::detect() {
         Ok(p) => p,
         Err(e) => return run_fail(e),
@@ -124,7 +135,7 @@ fn cmd_run(
     if !driver::Podman::is_remote() {
         driver::warn_rootful();
     }
-    let (spec, name, base, hashed) = match prepare_create(&pod, profile, image, paths, box_name) {
+    let (spec, name, base, hashed) = match prepare_create(&pod, req) {
         Ok(x) => x,
         Err(e) => return run_fail(e),
     };
@@ -132,7 +143,7 @@ fn cmd_run(
         Ok(n) => n,
         Err(e) => return run_fail(e),
     };
-    run_session(&pod, &name, &spec, env, profile)
+    run_session(&pod, &name, &spec, env, req.profile)
 }
 
 /// Map a `run` failure to exit 1 (the error is already descriptive).
@@ -204,39 +215,39 @@ static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// The shared create pipeline: parse the profile (a complete
 /// `containers.conf` — replace semantics, no merging), pre-expand
-/// (`[env]`, `image`, and — unless the `-n` flag is present — the
-/// profile's `name` key), resolve the image (the `-i` flag > the
+/// (`[env]`, `image`, `arch`, and — unless the `-n` flag is present —
+/// the profile's `name` key), resolve the image (the `-i` flag > the
 /// expanded profile key), one image inspect (layout WORKDIR + declared
-/// base name), decide the box name — always defined: the `-n` flag
-/// (verbatim), the profile's `name` key (a fresh random token appended
-/// unless `name_unique = false`), or a generated unique name from the
-/// image base — so it is known before the rest of the profile expands,
-/// finish the expansion (`STEELBX_BOX_NAME` = the box name), derive the
-/// mount layout, and build the full spec. Returns
+/// base name; the effective arch — the `--arch` flag > the profile's
+/// `arch` key > the host — is carried into the pull), decide the box
+/// name — always defined: the `-n` flag (verbatim), the profile's
+/// `name` key (a fresh random token appended unless
+/// `name_unique = false`), or a generated unique name from the image
+/// base — so it is known before the rest of the profile expands,
+/// finish the expansion (`STEELBX_BOX_NAME` = the box name), derive
+/// the mount layout, and build the full spec. Returns
 /// (spec, box name, base, hashed).
 fn prepare_create(
     pod: &Podman,
-    profile: &str,
-    image: Option<&str>,
-    paths: &[String],
-    box_name: Option<&str>,
+    req: &CreateRequest,
 ) -> anyhow::Result<(CreateSpec, String, String, bool)> {
     // 1. Parse the profile (TOML only — no expansion, no validation).
-    let mut cfg = SteelbxConfig::parse_profile(profile)?;
+    let mut cfg = SteelbxConfig::parse_profile(req.profile)?;
     // 2. Pre-pass: decide the name (the `-n` flag verbatim, else the
     //    profile's `name` key — a fresh token appended unless
-    //    `name_unique = false`), and expand `[env]` and `image` with
-    //    the final name as `STEELBX_BOX_NAME`.
-    let pre = SteelbxConfig::pre_expand(&mut cfg, box_name)?;
+    //    `name_unique = false`), and expand `[env]`, `image`, and
+    //    `arch` with the final name as `STEELBX_BOX_NAME`. The arch
+    //    is decided here because the image pull needs it.
+    let pre = SteelbxConfig::pre_expand(&mut cfg, req.box_name, req.arch)?;
     // 3. Image precedence: the `-i` flag > the expanded profile key.
-    let image = resolve_image(image, pre.image.as_deref(), profile)?;
+    let image = resolve_image(req.image, pre.image.as_deref(), req.profile)?;
     // 4. One image inspect: layout (WORKDIR, overridable) + declared
-    //    base name.
-    let meta = pod.image_meta(&image)?;
+    //    base name. The effective arch selects the pulled manifest.
+    let meta = pod.image_meta(&image, pre.arch.as_deref())?;
     // 5. The box name — always defined: the final name when declared
     //    (verbatim when pinned); else a generated unique name from the
     //    image base.
-    let (box_name, base, hashed) = if let Some(n) = box_name {
+    let (box_name, base, hashed) = if let Some(n) = req.box_name {
         (n.to_string(), n.to_string(), false)
     } else if let Some(d) = pre.declared {
         (
@@ -252,7 +263,7 @@ fn prepare_create(
     //    STEELBX_BOX_NAME = the box name; validate.
     SteelbxConfig::finish_expand(&mut cfg, &box_name, &pre.file_env)?;
     // 7. Build the create spec (policy layer: CLI > config > image).
-    let (workdir, mounts) = create_layout(&cfg, &meta, paths)?;
+    let (workdir, mounts) = create_layout(&cfg, &meta, req.paths)?;
     let spec = CreateSpec {
         image: image.to_string(),
         workdir,

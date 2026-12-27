@@ -121,33 +121,25 @@ fn expand_token<'a>(
 /// plus the expanded `[env]` — so `image = "$IMG"` may refer to a
 /// variable declared in `env_files` or `[env]`. The profile's `name`
 /// key expands against the caller env plus `env_files` (it is decided
-/// first, so it cannot reference `[env]` values). The expanded values
-/// are stored in their slots; the full pass (`expand_rest`) does
-/// not re-expand them. Returns [`crate::config::PreExpand`] (expanded
-/// `image`, declared name, final name, `file_env`).
+/// first, so it cannot reference `[env]` values). The `arch` key is
+/// likewise decided here — the CLI `--arch` flag (verbatim, winning
+/// over the profile key, which is then not expanded at all) or the
+/// expanded, normalized profile value — because the image pull needs
+/// it before the full pass. The expanded values are stored in their
+/// slots; the full pass (`expand_rest`) does not re-expand them.
+/// Returns [`crate::config::PreExpand`] (expanded `image`, declared
+/// name, final name, `arch`, `file_env`).
 pub(crate) fn pre_expand(
     cfg: &mut SteelbxConfig,
     caller: &HashMap<String, String>,
     name_flag: Option<&str>,
+    arch_flag: Option<&str>,
 ) -> Result<crate::config::PreExpand> {
     let file_env = load_env_files_env(&cfg.env_files, caller)?;
     let mut ctx = caller.clone();
     merge_ctx(&mut ctx, &file_env);
-    // The name, decided first: the CLI `-n` flag (verbatim; it wins —
-    // the profile key is replaced by it), else the profile's `name`
-    // key. A declared name is unique by default: a fresh random token
-    // is appended unless `name_unique = false`.
-    let declared = match name_flag {
-        Some(n) => Some(n.to_string()),
-        None => expand_declared_name(cfg, &ctx)?,
-    };
-    let final_name = declared.as_ref().map(|d| {
-        if name_flag.is_some() || !cfg.name_unique() {
-            d.clone()
-        } else {
-            crate::driver::unique_name(d)
-        }
-    });
+    // The name, decided first (see `decide_name`).
+    let (declared, final_name) = decide_name(cfg, &ctx, name_flag)?;
     // When known, the final name is STEELBX_BOX_NAME for [env] and
     // image (it is the name the box is actually created as).
     if let Some(n) = &final_name {
@@ -169,10 +161,13 @@ pub(crate) fn pre_expand(
         .map(|v| expand_env(&v, &ctx, "image"))
         .transpose()?;
     cfg.image = image.clone();
+    // The arch, decided here (the pull needs it).
+    let arch = expand_arch(cfg, &ctx, arch_flag)?;
     Ok(crate::config::PreExpand {
         image,
         declared,
         final_name,
+        arch,
         file_env,
     })
 }
@@ -182,9 +177,9 @@ pub(crate) fn pre_expand(
 /// each `security_opts` element, each `mounts` spec, and the
 /// namespace/identity values (`cgroupns`, `ipc`, `pid`, `userns`,
 /// `user`, `workdir`, `ulimits`, `entry`, `init`). Keys never expand
-/// (an env key is a name, not a value). The `[env]`, `image`, and
-/// `name` slots were already expanded by the pre-pass (`pre_expand`)
-/// and are skipped. `box_name` is always defined (the CLI `-n`
+/// (an env key is a name, not a value). The `[env]`, `image`, `arch`,
+/// and `name` slots were already expanded by the pre-pass
+/// (`pre_expand`) and are skipped. `box_name` is always defined (the CLI `-n`
 /// override, the profile's `name` key, or the generated unique name):
 /// it is injected as `STEELBX_BOX_NAME` before the `[env]` values
 /// feed the context, so every value — including `[env]` — may
@@ -229,6 +224,58 @@ pub(crate) fn expand_rest(
         *m = expand_env(m, &ctx, &format!("mounts[{i}]"))?;
     }
     Ok(())
+}
+
+/// The effective architecture: the CLI flag wins verbatim (the
+/// profile key is replaced, never expanded), else the profile key,
+/// expanded against the full context (name + `[env]`) and normalized.
+/// Empty is absent, like `image`/`network`. The normalized value is
+/// stored in `cfg.arch` (so the full pass validates it as-is).
+fn expand_arch(
+    cfg: &mut SteelbxConfig,
+    ctx: &HashMap<String, String>,
+    arch_flag: Option<&str>,
+) -> Result<Option<String>> {
+    let arch = match arch_flag {
+        Some(a) => Some(crate::driver::normalize_arch(a)?),
+        None => match cfg.arch.take() {
+            Some(v) => {
+                let expanded = expand_env(&v, ctx, "arch")?.trim().to_string();
+                if expanded.is_empty() {
+                    None
+                } else {
+                    Some(crate::driver::normalize_arch(&expanded)?)
+                }
+            }
+            None => None,
+        },
+    };
+    cfg.arch = arch.clone();
+    Ok(arch)
+}
+
+/// Decide the box name: the CLI `-n` flag (verbatim; it wins — the
+/// profile key is replaced by it), else the profile's `name` key. A
+/// declared name is unique by default: a fresh random token is
+/// appended unless `name_unique = false`. Returns
+/// `(declared, final_name)`.
+fn decide_name(
+    cfg: &mut SteelbxConfig,
+    ctx: &HashMap<String, String>,
+    name_flag: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    let declared = match name_flag {
+        Some(n) => Some(n.to_string()),
+        None => expand_declared_name(cfg, ctx)?,
+    };
+    let final_name = declared.as_ref().map(|d| {
+        if name_flag.is_some() || !cfg.name_unique() {
+            d.clone()
+        } else {
+            crate::driver::unique_name(d)
+        }
+    });
+    Ok((declared, final_name))
 }
 
 /// Expand the profile's `name` key (caller+files; empty is absent;
@@ -421,7 +468,7 @@ mod tests {
         };
 
         let caller: HashMap<String, String> = std::env::vars().collect();
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         expand_rest(&mut cfg, &caller, "box", &pre.file_env).unwrap();
         // The inline [env] feeds the ctx after env_files, so its (already
         // expanded) value shadows the file's FOO for later expansion —
@@ -449,7 +496,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         expand_rest(&mut cfg, &caller, "box", &pre.file_env).unwrap();
         assert_eq!(cfg.network.as_deref(), Some("bar"));
         assert_eq!(cfg.cgroupns.as_deref(), Some("bar"));
@@ -467,7 +514,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         assert_eq!(pre.declared.as_deref(), Some("pi-agent"));
         assert_eq!(pre.final_name.as_deref(), Some("pi-agent"));
         expand_rest(&mut cfg, &caller, "pi-agent", &pre.file_env).unwrap();
@@ -484,10 +531,53 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, Some("flag-name")).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, Some("flag-name"), None).unwrap();
         assert_eq!(pre.final_name.as_deref(), Some("flag-name"));
         expand_rest(&mut cfg, &caller, "flag-name", &pre.file_env).unwrap();
         assert_eq!(cfg.network.as_deref(), Some("flag-name"));
+    }
+
+    #[test]
+    fn arch_expands_normalizes_and_flag_wins() {
+        // Profile arch: expanded against caller env + [env], then
+        // normalized (host spelling → container spelling).
+        let mut caller = HashMap::new();
+        caller.insert("TARGET".to_string(), "aarch64".to_string());
+        let mut cfg = SteelbxConfig {
+            arch: Some("$TARGET".to_string()),
+            ..Default::default()
+        };
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
+        assert_eq!(pre.arch.as_deref(), Some("arm64"));
+        assert_eq!(cfg.arch.as_deref(), Some("arm64"));
+
+        // The CLI flag wins verbatim (normalized) and the profile key
+        // is not expanded at all — an unset reference there is no error.
+        let mut cfg = SteelbxConfig {
+            arch: Some("$UNSET_ARCH_VAR".to_string()),
+            ..Default::default()
+        };
+        let pre = pre_expand(&mut cfg, &caller, None, Some("x86_64")).unwrap();
+        assert_eq!(pre.arch.as_deref(), Some("amd64"));
+        assert_eq!(cfg.arch.as_deref(), Some("amd64"));
+
+        // Empty profile arch is absent, like `network`/`image`.
+        let mut cfg = SteelbxConfig {
+            arch: Some("  ".to_string()),
+            ..Default::default()
+        };
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
+        assert_eq!(pre.arch, None);
+        assert_eq!(cfg.arch, None);
+
+        // An unknown arch fails loudly, naming the key.
+        let mut cfg = SteelbxConfig {
+            arch: Some("mips".to_string()),
+            ..Default::default()
+        };
+        assert!(pre_expand(&mut cfg, &caller, None, None).is_err());
+        let mut cfg = SteelbxConfig::default();
+        assert!(pre_expand(&mut cfg, &caller, None, Some("mips")).is_err());
     }
 
     #[test]
@@ -499,7 +589,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         expand_rest(&mut cfg, &caller, "box", &pre.file_env).unwrap();
         assert_eq!(cfg.network.as_deref(), Some("bar"));
         assert!(cfg.env.is_empty());
@@ -524,7 +614,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         expand_rest(&mut cfg, &caller, "box", &pre.file_env).unwrap();
         assert_init_steps(cfg.init.as_ref().unwrap());
         // entry arg is expanded.
@@ -572,7 +662,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         assert_eq!(pre.image.as_deref(), Some("localhost/pi-steelbx:latest"));
         assert_eq!(pre.declared.as_deref(), Some("pi-agent"));
         assert_eq!(pre.final_name.as_deref(), Some("pi-agent"));
@@ -599,7 +689,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         assert!(expand_rest(&mut cfg, &caller, "box", &pre.file_env).is_err());
     }
 
@@ -612,7 +702,7 @@ mod tests {
             ..Default::default()
         };
 
-        let pre = pre_expand(&mut cfg, &caller, None).unwrap();
+        let pre = pre_expand(&mut cfg, &caller, None, None).unwrap();
         assert!(expand_rest(&mut cfg, &caller, "box", &pre.file_env).is_err());
     }
 }

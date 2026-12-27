@@ -124,6 +124,14 @@ pub struct SteelbxConfig {
     /// required. Expanded like every other string value.
     #[serde(default)]
     pub image: Option<String>,
+    /// The container architecture (podman `--arch`, e.g. `arm64`,
+    /// `amd64`); absent or empty = the host's architecture (podman's
+    /// default). The CLI `--arch`/`-a` flag overrides it for one
+    /// create/run. Decided in the pre-pass (like `image`) because the
+    /// image pull needs it; expanded like every other string value
+    /// and normalized to podman's spelling (`aarch64` → `arm64`).
+    #[serde(default)]
+    pub arch: Option<String>,
     /// Podman network (`bridge`, `pasta`, `none`, ...); absent or empty =
     /// podman's default network (no `--network` flag passed).
     #[serde(default)]
@@ -245,6 +253,10 @@ pub struct PreExpand {
     pub image: Option<String>,
     pub declared: Option<String>,
     pub final_name: Option<String>,
+    /// The effective architecture (the CLI `--arch` flag, else the
+    /// expanded, normalized profile `arch` key); `None` = the host's
+    /// architecture. Needed before the image pull.
+    pub arch: Option<String>,
     pub file_env: IndexMap<String, String>,
 }
 
@@ -303,10 +315,14 @@ impl SteelbxConfig {
 
     /// The pre-pass of the load pipeline, against the process env:
     /// returns [`PreExpand`] (expanded `image`, declared name, final
-    /// name, `file_env`).
-    pub fn pre_expand(cfg: &mut Self, name_flag: Option<&str>) -> Result<PreExpand> {
+    /// name, `arch`, `file_env`).
+    pub fn pre_expand(
+        cfg: &mut Self,
+        name_flag: Option<&str>,
+        arch_flag: Option<&str>,
+    ) -> Result<PreExpand> {
         let caller: HashMap<String, String> = std::env::vars().collect();
-        crate::expand::pre_expand(cfg, &caller, name_flag)
+        crate::expand::pre_expand(cfg, &caller, name_flag, arch_flag)
     }
 
     /// The full pass of the load pipeline, against the process env:
@@ -383,7 +399,7 @@ impl SteelbxConfig {
         // Warn before expansion (mounts still have $ references).
         Self::warn_runtime_env_in_mounts(cfg);
         let caller: HashMap<String, String> = std::env::vars().collect();
-        let pre = crate::expand::pre_expand(cfg, &caller, None)?;
+        let pre = crate::expand::pre_expand(cfg, &caller, None, None)?;
         // The box name — always defined: the final name (the declared
         // `name`, a fresh random token appended unless
         // `name_unique = false`), else a generated unique name from
@@ -504,9 +520,16 @@ impl SteelbxConfig {
         validate_init(&mut cfg.init)?;
         validate_entry(&cfg.entry)?;
         // `network = ""` means "don't pass a flag", same as omitting it;
-        // `image = ""` means "no image declared", same as omitting it.
+        // `image = ""` means "no image declared", same as omitting it;
+        // `arch = ""` likewise. The arch is normalized here too (the
+        // pre-pass already normalized it; this keeps `load_from`
+        // callers that skip the pre-pass honest).
         cfg.network = trim_or_absent(cfg.network.take());
         cfg.image = trim_or_absent(cfg.image.take());
+        cfg.arch = match cfg.arch.take() {
+            Some(v) if !v.trim().is_empty() => Some(crate::driver::normalize_arch(&v)?),
+            _ => None,
+        };
         cfg.mount_dest = trim_or_absent(cfg.mount_dest.take());
         // `mount_dest` is a keyword (like `workdir` values): shape-checked.
         MountDest::parse(cfg.mount_dest.as_deref())?;
@@ -617,6 +640,54 @@ mod tests {
         // A key steelbx sets on a derived mount cannot be re-specified.
         std::fs::write(&p, "image = \"img\"\nmount_options = [\"type=volume\"]\n").unwrap();
         assert!(SteelbxConfig::load_from(&p).is_err());
+    }
+
+    #[test]
+    fn arch_loads_expands_and_normalizes() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("containers.conf");
+        // Absent = host default.
+        std::fs::write(&p, "image = \"img\"\n").unwrap();
+        assert_eq!(SteelbxConfig::load_from(&p).unwrap().arch, None);
+        // Host spelling normalizes to the container spelling.
+        std::fs::write(&p, "arch = \"aarch64\"\n").unwrap();
+        assert_eq!(
+            SteelbxConfig::load_from(&p).unwrap().arch.as_deref(),
+            Some("arm64")
+        );
+        // Empty is absent, like `network`/`image`.
+        std::fs::write(&p, "arch = \"  \"\n").unwrap();
+        assert_eq!(SteelbxConfig::load_from(&p).unwrap().arch, None);
+        // Unknown arch is an error naming the key.
+        std::fs::write(&p, "arch = \"mips\"\n").unwrap();
+        assert!(SteelbxConfig::load_from(&p).is_err());
+        // Expansion: the pre-pass resolves `$VAR` before the pull.
+        let cfg = expand_against("arch = \"${TARGET:-arm64}\"\n", &[], None, "base").unwrap();
+        assert_eq!(cfg.arch.as_deref(), Some("arm64"));
+    }
+
+    #[test]
+    fn cli_arch_flag_wins_over_profile_arch() {
+        // The create pipeline: `--arch` replaces the profile key
+        // (never expanded), and the effective arch is what
+        // `finish_expand` leaves in `cfg.arch`.
+        let t = tempfile::tempdir().unwrap();
+        let profiles = t.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::write(profiles.join("p.conf"), "arch = \"$UNSET_ARCH_VAR\"\n").unwrap();
+        let dirs = std::slice::from_ref(&profiles);
+        let mut cfg =
+            SteelbxConfig::parse_from(&SteelbxConfig::find_profile_path("p", dirs).unwrap())
+                .unwrap();
+        let pre = SteelbxConfig::pre_expand(&mut cfg, None, Some("x86_64")).unwrap();
+        assert_eq!(pre.arch.as_deref(), Some("amd64"));
+        SteelbxConfig::finish_expand(
+            &mut cfg,
+            pre.final_name.as_deref().unwrap_or("base"),
+            &pre.file_env,
+        )
+        .unwrap();
+        assert_eq!(cfg.arch.as_deref(), Some("amd64"));
     }
 
     #[test]
@@ -988,7 +1059,7 @@ ulimits = ["host"]
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let mut cfg: SteelbxConfig = toml::from_str(raw).unwrap();
-        let pre = crate::expand::pre_expand(&mut cfg, &env, name_flag)?;
+        let pre = crate::expand::pre_expand(&mut cfg, &env, name_flag, None)?;
         // The name (as in the create pipeline): the final name (the
         // flag, or the declared name — a fresh token appended unless
         // `name_unique = false`), else a generated name on `base`.
@@ -1250,7 +1321,7 @@ image = "img-${STEELBX_BOX_NAME}"
         let mut cfg =
             SteelbxConfig::parse_from(&SteelbxConfig::find_profile_path("p", dirs).unwrap())
                 .unwrap();
-        let pre = SteelbxConfig::pre_expand(&mut cfg, Some("from-flag")).unwrap();
+        let pre = SteelbxConfig::pre_expand(&mut cfg, Some("from-flag"), None).unwrap();
         SteelbxConfig::finish_expand(&mut cfg, pre.final_name.as_deref().unwrap(), &pre.file_env)
             .unwrap();
         assert_eq!(cfg.name.as_deref(), Some("from-flag"));
@@ -1264,7 +1335,7 @@ image = "img-${STEELBX_BOX_NAME}"
         let mut cfg =
             SteelbxConfig::parse_from(&SteelbxConfig::find_profile_path("q", dirs).unwrap())
                 .unwrap();
-        let pre = SteelbxConfig::pre_expand(&mut cfg, None).unwrap();
+        let pre = SteelbxConfig::pre_expand(&mut cfg, None, None).unwrap();
         SteelbxConfig::finish_expand(&mut cfg, pre.final_name.as_deref().unwrap(), &pre.file_env)
             .unwrap();
         assert_eq!(cfg.name.as_deref(), Some("from-profile"));

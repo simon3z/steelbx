@@ -88,7 +88,7 @@ Created box: my-workload-1a2b3c4d
 Enter with: steelbx enter my-workload-1a2b3c4d
 ```
 
-- `create [-p <profile>] [-i <image>] [-n <box-name>] <paths...>` — the
+- `create [-p <profile>] [-i <image>] [-n <box-name>] [-a <arch>] <paths...>` — the
   profile (default: `default`) selects the policy; the image comes
   from the profile's `image` key (overridable with `-i`; auto-pulled
   if not local); the box
@@ -102,7 +102,7 @@ Enter with: steelbx enter my-workload-1a2b3c4d
   `mount_dest = "absolute"`); the box is left in `created` state and
   started on its first `enter`
 
-- `run [-p <profile>] [-i <image>] [-n <name>] [-e NAME] <paths...>` —
+- `run [-p <profile>] [-i <image>] [-n <name>] [-a <arch>] [-e NAME] <paths...>` —
   a disposable box: creates the box (a unique name unless `-n` pins
   one verbatim), enters it, and force-removes it on the way out — like
   `podman run --rm`. The profile is a flag (`-p`), so every positional
@@ -305,6 +305,7 @@ are not tracked by the label.
 |---|---|
 | `image` (profile) | The image this policy applies to; auto-pulled if not local. Its `WORKDIR` is the mount base (overridable below) — an image with no `WORKDIR` gets the default layout `/work`. |
 | `-i` (CLI) | Image override for one create (the profile's `image` is the default); auto-pulled if not local. |
+| `arch` (config) | The container architecture (podman `--arch`, e.g. `arm64`, `amd64`): selects the image manifest at pull/create. Expanded like every other string value; host spellings normalize (`aarch64` → `arm64`, `x86_64` → `amd64`). Absent or empty = the host's architecture (no flag passed). Precedence: the `-a`/`--arch` CLI flag > this key > the host default. A foreign arch needs `qemu-user` + binfmt registered on the host — `create` succeeds either way; only the first start fails without emulation. Create-time only: `enter`/`exec` never take an arch. |
 | `name` (config) | The declared box-name base; expanded against the caller env plus `env_files` (it is decided first, so it cannot reference `[env]` values) and shape-checked (a valid podman name; empty is absent). Unique by default: a fresh random token is appended unless `name_unique = false` (then pinned verbatim — a taken name is an error). Precedence: the `-n` flag (verbatim) > this key > a generated unique name from the image base. The effective name is the `STEELBX_BOX_NAME` expansion variable. |
 | `name_unique` (config) | Whether a declared `name` gets a fresh random token appended: unique by default; `false` pins the name verbatim. Absent = `true`; only applies when `name` is present. |
 | CLI paths | Each is canonicalized and bind-mounted at `<workdir>/<basename>`; there is no `dest` to declare. |
@@ -330,8 +331,8 @@ shapes are rejected by validation, before anything runs.
 
 | Command | Behavior |
 |---|---|
-| `steelbx create [-p <profile>] [-i <image>] [-n <box-name>] <paths...>` | Create the box (created state; starts on first `enter`). Profile defaults to `default`. `-n` pins the name verbatim; without it, the name is unique: the profile's `name` key (or the image base) + a fresh 8-hex token (`name_unique = false` pins verbatim instead). Tab-completion suggests profiles, marker-labeled images for `-i`, existing box names for `-n`, and directories for the paths |
-| `steelbx run [-p <profile>] [-i <image>] [-n <name>] [-e NAME] <paths...>` | Disposable box: create → enter → auto-rm, like `podman run --rm`. The profile is a flag (`-p`) so every positional is a mount dir; the name is `-n` (verbatim) or a unique name (the profile's `name` key, or the image base, + a fresh token); the box is force-removed on exit and the exit code is the session's (130 if interrupted). TTY required |
+| `steelbx create [-p <profile>] [-i <image>] [-n <box-name>] [-a <arch>] <paths...>` | Create the box (created state; starts on first `enter`). Profile defaults to `default`. `-n` pins the name verbatim; without it, the name is unique: the profile's `name` key (or the image base) + a fresh 8-hex token (`name_unique = false` pins verbatim instead). `-a` overrides the profile's `arch` key for one create. Tab-completion suggests profiles, marker-labeled images for `-i`, existing box names for `-n`, and directories for the paths |
+| `steelbx run [-p <profile>] [-i <image>] [-n <name>] [-a <arch>] [-e NAME] <paths...>` | Disposable box: create → enter → auto-rm, like `podman run --rm`. The profile is a flag (`-p`) so every positional is a mount dir; the name is `-n` (verbatim) or a unique name (the profile's `name` key, or the image base, + a fresh token); `-a` overrides the profile's `arch` key for one run; the box is force-removed on exit and the exit code is the session's (130 if interrupted). TTY required |
 | `steelbx enter <box-name> [-e NAME]` | Start if needed, interactive shell (TTY required); `-e NAME` exposes a caller env var for the session (the box's declared runtime env is always injected) |
 | `steelbx exec <box-name> [-e NAME] cmd...` | One-shot command; `-e NAME` as above |
 | `steelbx rm <box-name> [--force] [--volumes]` | Remove; silent on success, `--force` kills running. The box's `delete_volumes` volumes (its `box.volumes` label) are removed with it; `--volumes` removes every `type=volume` mount the box carried. In-use volumes (another live box still mounts them) survive, named in the error |

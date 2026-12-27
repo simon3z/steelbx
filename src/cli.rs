@@ -45,6 +45,13 @@ pub enum Cmd {
         /// Completes from the live boxes.
         #[arg(short = 'n', long = "name", add = ArgValueCompleter::new(crate::complete::box_name_candidates))]
         box_name: Option<String>,
+        /// Container architecture override for the profile's `arch`
+        /// key (e.g. `arm64`, `amd64`; host spellings like `aarch64`
+        /// normalize). Precedence: this flag > the profile's `arch`
+        /// key > the host's architecture. Selects the image manifest
+        /// at pull/create (foreign arches need qemu-user + binfmt).
+        #[arg(short = 'a', long = "arch")]
+        arch: Option<String>,
         /// Host paths, mounted at <WORKDIR>/<basename> (the profile key
         /// mount_dest = absolute mounts each at its own full path)
         #[arg(value_hint = ValueHint::DirPath)]
@@ -69,6 +76,13 @@ pub enum Cmd {
         /// expansion variable).
         #[arg(short = 'n', long = "name", add = ArgValueCompleter::new(crate::complete::box_name_candidates))]
         box_name: Option<String>,
+        /// Container architecture override for the profile's `arch`
+        /// key (e.g. `arm64`, `amd64`; host spellings like `aarch64`
+        /// normalize). Precedence: this flag > the profile's `arch`
+        /// key > the host's architecture. Selects the image manifest
+        /// at pull/create (foreign arches need qemu-user + binfmt).
+        #[arg(short = 'a', long = "arch")]
+        arch: Option<String>,
         /// Expose a caller env variable to the session (bare NAME).
         /// Repeatable. The box's declared runtime env is always
         /// injected.

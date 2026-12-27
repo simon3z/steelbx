@@ -156,6 +156,11 @@ pub struct CreateSpec {
     pub privileged: bool,
     pub no_hosts: bool,
     pub ulimits: Vec<String>,
+    /// The container architecture (normalized, e.g. `arm64`), rendered
+    /// as podman `--arch`; absent ⇒ the host's architecture (podman's
+    /// default). Create-time only: it selects the image manifest at
+    /// pull/create and is immutable once the box exists.
+    pub arch: Option<String>,
 }
 
 impl From<&crate::config::SteelbxConfig> for CreateSpec {
@@ -194,6 +199,7 @@ impl From<&crate::config::SteelbxConfig> for CreateSpec {
             privileged: cfg.privileged,
             no_hosts: cfg.no_hosts,
             ulimits: cfg.ulimits.clone(),
+            arch: cfg.arch.clone(),
         }
     }
 }
@@ -235,6 +241,7 @@ impl Podman {
         }
         Self::mount_flags(&mut args, spec);
         Self::value_flags(&mut args, spec);
+        Self::platform_flags(&mut args, spec);
         Self::identity_flags(&mut args, spec);
         Self::label_flags(&mut args, box_name, spec);
         Self::tail_flags(&mut args, spec);
@@ -294,6 +301,16 @@ impl Podman {
             // Podman `--security-opt key=value` (e.g. `label=disable`);
             // off by default — the config decides.
             Self::flag(args, "--security-opt", opt);
+        }
+    }
+
+    /// The container architecture: `--arch` when declared (the CLI
+    /// `--arch` flag overrides the profile `arch` key before the spec
+    /// is built); absent ⇒ podman uses the host architecture. Policy,
+    /// not baseline — the pinned flag set stays arch-agnostic.
+    fn platform_flags(args: &mut Vec<String>, spec: &CreateSpec) {
+        if let Some(a) = &spec.arch {
+            Self::flag(args, "--arch", a);
         }
     }
 
@@ -478,6 +495,20 @@ mod tests {
         ] {
             assert!(!a.contains(&flag.to_string()), "'{flag}' must be absent");
         }
+    }
+
+    #[test]
+    fn arch_flag_only_when_declared() {
+        // Absent: no flag — podman defaults to the host architecture.
+        let a = Podman::create_args("pi", &spec());
+        assert!(!a.iter().any(|x| x == "--arch"));
+        // Declared: one `--arch` flag, before the image (the tail).
+        let mut s = spec();
+        s.arch = Some("arm64".into());
+        let a = Podman::create_args("pi", &s);
+        let i = a.iter().position(|x| x == "--arch").unwrap();
+        assert_eq!(a[i + 1], "arm64");
+        assert!(i < a.iter().position(|x| x == "img").unwrap());
     }
 
     #[test]
